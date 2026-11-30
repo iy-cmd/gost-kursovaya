@@ -445,6 +445,7 @@ def audit(path: str, profile_arg: str = 'auto') -> tuple[str, list]:
         sid = tval(ppr_el, 'pStyle') or ''
         if sid.upper().startswith('TOC'):
             continue
+        has_num_pr = ppr_el is not None and ppr_el.find(qn('numPr')) is not None
 
         n_body += 1
         fc[er.get('font')] += 1
@@ -459,7 +460,7 @@ def audit(path: str, profile_arg: str = 'auto') -> tuple[str, list]:
                 bad_line += 1
 
         fl = ep.get('firstLine')
-        if fl is None or abs(fl - prof['first_line_tw']) > 25:
+        if not has_num_pr and (fl is None or abs(fl - prof['first_line_tw']) > 25):
             bad_first += 1
 
         if prof['justify'] and ep.get('jc') != 'both':
@@ -664,6 +665,7 @@ def audit(path: str, profile_arg: str = 'auto') -> tuple[str, list]:
 
     # --- 9. Приложения ---
     colored_code = 0
+    code_sizes = Counter()
     for i in range(app_idx, len(paras)):
         p = paras[i]
         t = text_of(p)
@@ -671,7 +673,10 @@ def audit(path: str, profile_arg: str = 'auto') -> tuple[str, list]:
         if m:
             letter = m.group(1)
             check('6.17.4', f'Буква приложения «{letter}»', letter not in 'ЁЗЙОЧЪЫЬ', t[:40])
-        elif i > app_idx + 2:
+        elif i > app_idx + 2 and t:
+            _, code_er = effective_para_props(p, styles_info)
+            if code_er.get('size'):
+                code_sizes[code_er['size']] += 1
             for r in p.iter(W + 'r'):
                 c = r.find(qn('rPr') + '/' + qn('color'))
                 if c is not None and (c.get(W + 'val') or '').upper() not in ('000000', 'AUTO', ''):
@@ -680,6 +685,19 @@ def audit(path: str, profile_arg: str = 'auto') -> tuple[str, list]:
     if app_idx < len(paras):
         check('3.2.7 МТЭК', 'Листинг кода строго чёрным цветом', colored_code == 0,
               f'строк с цветной подсветкой: {colored_code}', warn=True)
+        if code_sizes:
+            main_csz = code_sizes.most_common(1)[0][0]
+            check('3.2.7 МТЭК', 'Кегль листинга (14 пт, для большого кода 12 пт)',
+                  main_csz >= 12, f'основной кегль: {main_csz} пт (рекомендуется 14 пт или 12 пт для большого кода)',
+                  warn=True)
+
+    # Проверка длинных ИИ-тире '—' (U+2014) по телу, таблицам и источникам
+    em_dash_cnt = (
+        sum(text_of(p).count('\u2014') for p in paras[body_start:app_idx] if not is_toc_para(p))
+        + sum(text_of(tc).count('\u2014') for tbl in main_tbls for tc in tbl.iter(W + 'tc'))
+    )
+    check('3.2.1 МТЭК', 'Отсутствие длинных ИИ-тире «—» (U+2014)', em_dash_cnt == 0,
+          f'длинных тире «—» (U+2014): {em_dash_cnt}' + (' (заменить на «–» или перестроить фразу)' if em_dash_cnt else ''))
 
     # --- 10. Гигиена кодировки и естественность стиля (humanizer-ru) ---
     if _lint_style is not None and getattr(_lint_style, 'RULES_PATH', None) and Path(_lint_style.RULES_PATH).exists():

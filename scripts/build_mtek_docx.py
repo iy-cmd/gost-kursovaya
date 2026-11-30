@@ -22,7 +22,7 @@ from docx.enum.table import WD_ALIGN_VERTICAL, WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
-from docx.shared import Cm, Mm, Pt, RGBColor
+from docx.shared import Cm, Mm, Pt, RGBColor, Twips
 from lxml import etree
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -34,10 +34,12 @@ from mtek_common import (  # noqa: E402
     R_NS,
     W,
     XML_SPACE,
+    add_mtek_numbering,
     configure_styles_xml,
     load_kp_template_footers,
     make_field_runs,
     normalize_quotes_ru,
+    strip_ai_em_dashes,
     update_kp_stamps,
     update_settings_xml,
 )
@@ -78,9 +80,26 @@ def _add_p(doc, text='', style=None, align=WD_ALIGN_PARAGRAPH.JUSTIFY, first_lin
         pf.page_break_before = True
     if text:
         clean_text = normalize_quotes_ru(text) if normalize_quotes else text
+        if normalize_quotes:
+            clean_text = strip_ai_em_dashes(clean_text)
         r = p.add_run(clean_text)
         _set_run_font(r, size_pt=size_pt, bold=bold)
     return p
+
+
+def _attach_num_pr(p, num_id: int, ilvl: int = 0):
+    ppr = p._p.get_or_add_pPr()
+    old = ppr.find(qn('w:numPr'))
+    if old is not None:
+        ppr.remove(old)
+    np = OxmlElement('w:numPr')
+    il = OxmlElement('w:ilvl')
+    il.set(qn('w:val'), str(ilvl))
+    ni = OxmlElement('w:numId')
+    ni.set(qn('w:val'), str(num_id))
+    np.append(il)
+    np.append(ni)
+    ppr.append(np)
 
 
 def _add_blank(doc, count=1, line_spacing: float | None = 1.0, keep_next: bool = False):
@@ -336,12 +355,12 @@ def _build_table_chunk(doc, headers: list, rows_chunk: list, fsize: int, keep_to
             cp.paragraph_format.space_after = Pt(0)
             cp.paragraph_format.line_spacing = 1.0
             cp.paragraph_format.keep_with_next = keep_row or (r_i == 0 and bool(headers) and len(all_rows) > 1)
-            run = cp.add_run(normalize_quotes_ru(str(val)))
+            run = cp.add_run(strip_ai_em_dashes(normalize_quotes_ru(str(val))))
             _set_run_font(run, size_pt=fsize, bold=False)
     return tbl
 
 
-def _render_blocks(doc, blocks: list, prof: dict, base_dir: Path):
+def _render_blocks(doc, blocks: list, prof: dict, base_dir: Path, num_state: dict | None = None):
     fl = prof['first_line_cm']
     for blk in blocks:
         btype = blk.get('type', 'p')
@@ -351,9 +370,28 @@ def _render_blocks(doc, blocks: list, prof: dict, base_dir: Path):
         elif btype == 'bullets':
             items = blk.get('items', [])
             for idx, item in enumerate(items):
-                txt = item.rstrip(' ;.')
+                txt = strip_ai_em_dashes(item.rstrip(' ;.'))
                 suffix = '.' if idx == len(items) - 1 else ';'
-                _add_p(doc, f'– {txt}{suffix}', align=WD_ALIGN_PARAGRAPH.JUSTIFY, first_line_cm=fl)
+                p_li = _add_p(doc, f'{txt}{suffix}', align=WD_ALIGN_PARAGRAPH.JUSTIFY, first_line_cm=0)
+                p_li.paragraph_format.left_indent = Twips(1560)
+                p_li.paragraph_format.first_line_indent = Twips(-426)
+                _attach_num_pr(p_li, 90)
+
+        elif btype == 'numbered':
+            items = blk.get('items', [])
+            if num_state is not None:
+                nid = num_state['next_num_id']
+                num_state['next_num_id'] += 1
+                num_state['body_num_ids'].append(nid)
+            else:
+                nid = 92
+            for idx, item in enumerate(items):
+                txt = strip_ai_em_dashes(item.rstrip(' ;.'))
+                suffix = '.' if idx == len(items) - 1 else ';'
+                p_li = _add_p(doc, f'{txt}{suffix}', align=WD_ALIGN_PARAGRAPH.JUSTIFY, first_line_cm=0)
+                p_li.paragraph_format.left_indent = Twips(1560)
+                p_li.paragraph_format.first_line_indent = Twips(-426)
+                _attach_num_pr(p_li, nid)
 
         elif btype == 'letters':
             letters = 'абвгдежзиклмнпрстуфхцчшщэюя'
@@ -473,7 +511,7 @@ def _render_blocks(doc, blocks: list, prof: dict, base_dir: Path):
                         _set_run_font(r0, size_pt=14)
                     r_sym = p_w.add_run(sym)
                     _set_run_font(r_sym, size_pt=14, italic=True)
-                    r_d = p_w.add_run(f' – {normalize_quotes_ru(desc.rstrip(" ;."))}{suf}')
+                    r_d = p_w.add_run(f' – {strip_ai_em_dashes(normalize_quotes_ru(desc.rstrip(" ;.")))}{suf}')
                     _set_run_font(r_d, size_pt=14)
 
 
@@ -495,6 +533,11 @@ def build_from_spec(spec: dict, out_path: str, base_dir: Path | None = None):
     start_page = int(spec.get('start_page', 2))
 
     doc = docx.Document()
+    # Инициализируем word/numbering.xml в пакете python-docx для настоящих списков
+    _tmp_num_p = doc.add_paragraph('', style='List Bullet')
+    _tmp_num_p._element.getparent().remove(_tmp_num_p._element)
+    num_state = {'body_num_ids': [], 'next_num_id': 92}
+
     _configure_section(doc.sections[0], prof, is_title=True, start_page=1)
     _add_title_page(doc, spec, profile_key)
 
@@ -507,7 +550,7 @@ def build_from_spec(spec: dict, out_path: str, base_dir: Path | None = None):
     if spec.get('introduction') is not None:
         _add_structural_heading(doc, 'ВВЕДЕНИЕ', toc_title='Введение', page_break=True, bold=prof['headings_bold'])
         _add_blank(doc, 2, keep_next=True)
-        _render_blocks(doc, spec['introduction'], prof, base_dir)
+        _render_blocks(doc, spec['introduction'], prof, base_dir, num_state)
 
     # Основная часть
     for sec in spec.get('sections', []):
@@ -517,7 +560,7 @@ def build_from_spec(spec: dict, out_path: str, base_dir: Path | None = None):
         has_subs = bool(sec.get('subsections'))
         if sec.get('blocks'):
             _add_blank(doc, 2, keep_next=True)
-            _render_blocks(doc, sec['blocks'], prof, base_dir)
+            _render_blocks(doc, sec['blocks'], prof, base_dir, num_state)
         elif has_subs:
             _add_blank(doc, 1, keep_next=True)
 
@@ -529,14 +572,14 @@ def build_from_spec(spec: dict, out_path: str, base_dir: Path | None = None):
                    align=WD_ALIGN_PARAGRAPH.LEFT, first_line_cm=prof['first_line_cm'],
                    bold=prof['headings_bold'], keep_next=True, page_break=sub_pb)
             _add_blank(doc, 2, keep_next=True)
-            _render_blocks(doc, sub.get('blocks', []), prof, base_dir)
+            _render_blocks(doc, sub.get('blocks', []), prof, base_dir, num_state)
             for sub3 in sub.get('subsubsections', []):
                 _add_blank(doc, 1)
                 _add_p(doc, sub3['title'].rstrip('.'), style='Heading 3',
                        align=WD_ALIGN_PARAGRAPH.LEFT, first_line_cm=prof['first_line_cm'],
                        bold=prof['headings_bold'], keep_next=True, page_break=bool(sub3.get('page_break', False)))
                 _add_blank(doc, 1, keep_next=True)
-                _render_blocks(doc, sub3.get('blocks', []), prof, base_dir)
+                _render_blocks(doc, sub3.get('blocks', []), prof, base_dir, num_state)
 
     # Обозначения и сокращения (по МТЭК с. 13/18 — перед списком источников, если заданы)
     if spec.get('abbreviations'):
@@ -555,7 +598,7 @@ def build_from_spec(spec: dict, out_path: str, base_dir: Path | None = None):
         _add_structural_heading(doc, 'ЗАКЛЮЧЕНИЕ', toc_title='Заключение',
                                 page_break=True, bold=prof['headings_bold'])
         _add_blank(doc, 2, keep_next=True)
-        _render_blocks(doc, spec['conclusion'], prof, base_dir)
+        _render_blocks(doc, spec['conclusion'], prof, base_dir, num_state)
 
     # Список использованных источников
     if spec.get('sources') is not None:
@@ -563,10 +606,11 @@ def build_from_spec(spec: dict, out_path: str, base_dir: Path | None = None):
                                 toc_title='Список использованных источников',
                                 page_break=True, bold=prof['headings_bold'])
         _add_blank(doc, 2, keep_next=True)
-        for idx, src_text in enumerate(spec['sources'], start=1):
-            _add_p(doc, f'{idx}. {src_text}',
-                   align=WD_ALIGN_PARAGRAPH.JUSTIFY, first_line_cm=prof['first_line_cm'],
-                   normalize_quotes=False)
+        for src_text in spec['sources']:
+            p_src = _add_p(doc, strip_ai_em_dashes(src_text),
+                           align=WD_ALIGN_PARAGRAPH.JUSTIFY, first_line_cm=prof['first_line_cm'],
+                           normalize_quotes=False)
+            _attach_num_pr(p_src, 91)
 
     # Приложения
     for app in spec.get('appendices', []):
@@ -592,9 +636,10 @@ def build_from_spec(spec: dict, out_path: str, base_dir: Path | None = None):
         for blk in app.get('blocks', []):
             btype = blk.get('type', 'code')
             if btype in ('code', 'code_file'):
+                fsize = blk.get('font_size', 14)
                 if blk.get('label'):
                     _add_p(doc, blk['label'], align=WD_ALIGN_PARAGRAPH.LEFT, first_line_cm=0,
-                           size_pt=blk.get('font_size', 11), keep_next=True,
+                           size_pt=fsize, keep_next=True,
                            normalize_quotes=False, line_spacing=1.0)
                     _add_blank(doc, 1)
                 if btype == 'code_file':
@@ -604,13 +649,12 @@ def build_from_spec(spec: dict, out_path: str, base_dir: Path | None = None):
                     code_txt = _read_code_file(fpath) if fpath.exists() else f'// Файл не найден: {fpath}'
                 else:
                     code_txt = blk.get('text', '')
-                fsize = blk.get('font_size', 11)
                 for line in code_txt.splitlines():
                     _add_p(doc, line, align=WD_ALIGN_PARAGRAPH.LEFT, first_line_cm=0,
                            size_pt=fsize, normalize_quotes=False, line_spacing=1.0)
                 _add_blank(doc, 1)
             else:
-                _render_blocks(doc, [blk], prof, base_dir)
+                _render_blocks(doc, [blk], prof, base_dir, num_state)
 
     buf = io.BytesIO()
     doc.save(buf)
@@ -639,6 +683,10 @@ def build_from_spec(spec: dict, out_path: str, base_dir: Path | None = None):
         repl = {'word/styles.xml': configure_styles_xml(zin.read('word/styles.xml'), profile_key)}
         if 'word/settings.xml' in zin.namelist():
             repl['word/settings.xml'] = update_settings_xml(zin.read('word/settings.xml'))
+        if 'word/numbering.xml' in zin.namelist():
+            repl['word/numbering.xml'] = add_mtek_numbering(
+                zin.read('word/numbering.xml'), body_num_ids=num_state['body_num_ids']
+            )
         if prof['frames']:
             rels = etree.fromstring(zin.read('word/_rels/document.xml.rels'))
             rmap = {r.get('Id'): r.get('Target') for r in rels}
@@ -703,7 +751,7 @@ SAMPLE_SPEC = {
             'kind': 'обязательное',
             'title': 'Листинг программы',
             'blocks': [
-                {'type': 'code', 'label': 'main.py', 'text': '# Точка входа программы\ndef main():\n    pass', 'font_size': 11},
+                {'type': 'code', 'label': 'main.py', 'text': '# Точка входа программы\ndef main():\n    pass', 'font_size': 14},
             ],
         },
     ],

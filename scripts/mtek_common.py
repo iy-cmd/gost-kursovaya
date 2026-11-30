@@ -364,7 +364,7 @@ def configure_styles_xml(styles_bytes: bytes, profile_key: str = 'mtek-kp') -> b
         set_rpr(af9, font='Arial', size_pt=9, bold=False, italic=True)
         afa = ensure_style('afa', 'Листинг программы', custom=True)
         set_ppr(afa, jc='left', first_line=0, left=0, line='240')
-        set_rpr(afa, font='Times New Roman', size_pt=12, bold=False)
+        set_rpr(afa, font='Times New Roman', size_pt=14, bold=False)
         aff4 = ensure_style('aff4', 'footer_mtek', custom=True)
         set_ppr(aff4, jc='center', first_line=0, left=0, line='240')
         set_rpr(aff4, font='Times New Roman', size_pt=10, bold=False)
@@ -411,3 +411,93 @@ def normalize_quotes_ru(text: str) -> str:
             out.append('»' if opened else '«')
             opened = not opened
     return ''.join(out)
+
+
+def strip_ai_em_dashes(text: str) -> str:
+    """Заменяет длинное ИИ-тире '—' (U+2014) на короткое тире '–' (U+2013)."""
+    if '\u2014' not in text:
+        return text
+    return text.replace('\u2014', '\u2013')
+
+
+def add_mtek_numbering(numbering_bytes: bytes, body_num_ids: list[int] | None = None) -> bytes:
+    """Добавляет в word/numbering.xml настоящие Word-списки МТЭК (маркированный '–', нумерованный и источники)."""
+    root = etree.fromstring(numbering_bytes)
+
+    def _mk_abs(abs_id: int, nsid_hex: str, num_fmt: str, lvl_text: str,
+                left_tw: int, hanging_tw: int | None = None,
+                first_line_tw: int | None = None, tab_tw: int = 1560) -> etree._Element:
+        abs_el = etree.Element(W + 'abstractNum')
+        abs_el.set(W + 'abstractNumId', str(abs_id))
+        etree.SubElement(abs_el, W + 'nsid').set(W + 'val', nsid_hex)
+        etree.SubElement(abs_el, W + 'multiLevelType').set(W + 'val', 'singleLevel')
+        lvl = etree.SubElement(abs_el, W + 'lvl')
+        lvl.set(W + 'ilvl', '0')
+        etree.SubElement(lvl, W + 'start').set(W + 'val', '1')
+        etree.SubElement(lvl, W + 'numFmt').set(W + 'val', num_fmt)
+        etree.SubElement(lvl, W + 'lvlText').set(W + 'val', lvl_text)
+        etree.SubElement(lvl, W + 'lvlJc').set(W + 'val', 'left')
+        ppr = etree.SubElement(lvl, W + 'pPr')
+        tabs = etree.SubElement(ppr, W + 'tabs')
+        t = etree.SubElement(tabs, W + 'tab')
+        t.set(W + 'val', 'num')
+        t.set(W + 'pos', str(tab_tw))
+        ind = etree.SubElement(ppr, W + 'ind')
+        ind.set(W + 'left', str(left_tw))
+        if hanging_tw is not None:
+            ind.set(W + 'hanging', str(hanging_tw))
+        elif first_line_tw is not None:
+            ind.set(W + 'firstLine', str(first_line_tw))
+        rpr = etree.SubElement(lvl, W + 'rPr')
+        rf = etree.SubElement(rpr, W + 'rFonts')
+        rf.set(W + 'ascii', 'Times New Roman')
+        rf.set(W + 'hAnsi', 'Times New Roman')
+        rf.set(W + 'cs', 'Times New Roman')
+        etree.SubElement(rpr, W + 'color').set(W + 'val', '000000')
+        etree.SubElement(rpr, W + 'sz').set(W + 'val', '28')
+        etree.SubElement(rpr, W + 'szCs').set(W + 'val', '28')
+        return abs_el
+
+    # Удалим возможные дубликаты наших ID при повторной обработке
+    reserved_abs = {'90', '91', '92'}
+    reserved_nums = {'90', '91'} | {str(nid) for nid in (body_num_ids or [])}
+    for el in list(root):
+        if el.tag == W + 'abstractNum' and el.get(W + 'abstractNumId') in reserved_abs:
+            root.remove(el)
+        elif el.tag == W + 'num' and el.get(W + 'numId') in reserved_nums:
+            root.remove(el)
+
+    abs_nodes = [
+        # 90: маркированный список '–' с маркером на 2,0 см и текстом на 2,75 см
+        _mk_abs(90, '4D544501', 'bullet', '\u2013', left_tw=1560, hanging_tw=426, tab_tw=1560),
+        # 91: нумерованный список источников (1. на 1,5 см, перенос строки от 0 см)
+        _mk_abs(91, '4D544502', 'decimal', '%1.', left_tw=0, first_line_tw=851, tab_tw=1247),
+        # 92: нумерованный список в теле (1. на 2,0 см, текст на 2,75 см)
+        _mk_abs(92, '4D544503', 'decimal', '%1.', left_tw=1560, hanging_tw=426, tab_tw=1560),
+    ]
+
+    # Вставляем abstractNum перед первым <w:num> по схеме OOXML
+    first_num = root.find(W + 'num')
+    if first_num is not None:
+        idx = list(root).index(first_num)
+        for off, ab in enumerate(abs_nodes):
+            root.insert(idx + off, ab)
+    else:
+        for ab in abs_nodes:
+            root.append(ab)
+
+    def _mk_num(num_id: int, abs_id: int, restart: bool = False):
+        num = etree.SubElement(root, W + 'num')
+        num.set(W + 'numId', str(num_id))
+        etree.SubElement(num, W + 'abstractNumId').set(W + 'val', str(abs_id))
+        if restart:
+            ov = etree.SubElement(num, W + 'lvlOverride')
+            ov.set(W + 'ilvl', '0')
+            etree.SubElement(ov, W + 'startOverride').set(W + 'val', '1')
+
+    _mk_num(90, 90, restart=False)
+    _mk_num(91, 91, restart=True)
+    for nid in (body_num_ids or []):
+        _mk_num(nid, 92, restart=True)
+
+    return etree.tostring(root, xml_declaration=True, encoding='UTF-8', standalone=True)
